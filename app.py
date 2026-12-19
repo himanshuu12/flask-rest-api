@@ -1,42 +1,75 @@
 
 import os
+import logging
 
 import mysql.connector
 from mysql.connector import Error, IntegrityError
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 
+
+# Load environment variables
 load_dotenv()
 
 app = Flask(__name__)
 
 
-# Connect to MySQL database
+# Logging configuration
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+
+logger = logging.getLogger(__name__)
+
+
+# Validate required environment variables
+REQUIRED_ENV_VARS = [
+    "DB_HOST",
+    "DB_NAME",
+    "DB_USER",
+    "DB_PASSWORD"
+]
+
+missing_vars = [
+    var for var in REQUIRED_ENV_VARS
+    if not os.getenv(var)
+]
+
+if missing_vars:
+    raise RuntimeError(
+        f"Missing required environment variables: {', '.join(missing_vars)}"
+    )
+
+
+# Database connection
 def get_db_connection():
     return mysql.connector.connect(
         host=os.getenv("DB_HOST"),
         port=int(os.getenv("DB_PORT", 3306)),
         database=os.getenv("DB_NAME"),
         user=os.getenv("DB_USER"),
-        password=os.getenv("DB_PASSWORD")
+        password=os.getenv("DB_PASSWORD"),
+        connection_timeout=5
     )
 
 
-# HOME
+# Home endpoint
 @app.route("/", methods=["GET"])
 def home():
     return jsonify({
         "message": "Welcome to our DevOps REST API",
         "status": "Application is running"
-    })
+    }), 200
 
 
-# HEALTH CHECK
+# Health check endpoint
 @app.route("/health", methods=["GET"])
 def health_check():
+    connection = None
+
     try:
         connection = get_db_connection()
-        connection.close()
 
         return jsonify({
             "status": "healthy",
@@ -44,19 +77,27 @@ def health_check():
         }), 200
 
     except Error:
+        logger.exception("Database connection failed during health check")
+
         return jsonify({
             "status": "unhealthy",
             "database": "disconnected"
         }), 503
 
+    finally:
+        if connection and connection.is_connected():
+            connection.close()
 
-# CREATE - Add a new user
+
+# Create a new user
 @app.route("/users", methods=["POST"])
 def create_user():
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
-        return jsonify({"error": "Request body must be valid JSON"}), 400
+        return jsonify({
+            "error": "Request body must contain valid JSON"
+        }), 400
 
     name = data.get("name")
     email = data.get("email")
@@ -82,31 +123,31 @@ def create_user():
         cursor.execute(query, (name.strip(), email.strip()))
         connection.commit()
 
-        user = {
-            "id": cursor.lastrowid,
-            "name": name.strip(),
-            "email": email.strip()
-        }
-
         return jsonify({
             "message": "User created successfully",
-            "user": user
+            "user": {
+                "id": cursor.lastrowid,
+                "name": name.strip(),
+                "email": email.strip()
+            }
         }), 201
 
     except IntegrityError:
         return jsonify({"error": "Email already exists"}), 409
 
     except Error:
+        logger.exception("Database operation failed while creating user")
         return jsonify({"error": "Database operation failed"}), 500
 
     finally:
         if cursor:
             cursor.close()
+
         if connection and connection.is_connected():
             connection.close()
 
 
-# READ - Get all users
+# Get all users
 @app.route("/users", methods=["GET"])
 def get_users():
     connection = None
@@ -121,20 +162,21 @@ def get_users():
         )
 
         users = cursor.fetchall()
-
         return jsonify(users), 200
 
     except Error:
+        logger.exception("Database operation failed while retrieving users")
         return jsonify({"error": "Database operation failed"}), 500
 
     finally:
         if cursor:
             cursor.close()
+
         if connection and connection.is_connected():
             connection.close()
 
 
-# READ - Get one user by ID
+# Get a user by ID
 @app.route("/users/<int:user_id>", methods=["GET"])
 def get_user(user_id):
     connection = None
@@ -157,22 +199,26 @@ def get_user(user_id):
         return jsonify(user), 200
 
     except Error:
+        logger.exception("Database operation failed while retrieving user")
         return jsonify({"error": "Database operation failed"}), 500
 
     finally:
         if cursor:
             cursor.close()
+
         if connection and connection.is_connected():
             connection.close()
 
 
-# UPDATE - Update an existing user
+# Update a user
 @app.route("/users/<int:user_id>", methods=["PATCH"])
 def update_user(user_id):
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict) or not data:
-        return jsonify({"error": "Provide valid JSON data to update"}), 400
+        return jsonify({
+            "error": "Provide valid JSON data to update"
+        }), 400
 
     updates = {}
 
@@ -197,13 +243,11 @@ def update_user(user_id):
         cursor = connection.cursor(dictionary=True)
 
         cursor.execute(
-            "SELECT id, name, email FROM users WHERE id = %s",
+            "SELECT id FROM users WHERE id = %s",
             (user_id,)
         )
 
-        user = cursor.fetchone()
-
-        if user is None:
+        if cursor.fetchone() is None:
             return jsonify({"error": "User not found"}), 404
 
         set_clause = ", ".join(
@@ -235,16 +279,18 @@ def update_user(user_id):
         return jsonify({"error": "Email already exists"}), 409
 
     except Error:
+        logger.exception("Database operation failed while updating user")
         return jsonify({"error": "Database operation failed"}), 500
 
     finally:
         if cursor:
             cursor.close()
+
         if connection and connection.is_connected():
             connection.close()
 
 
-# DELETE - Delete a user
+# Delete a user
 @app.route("/users/<int:user_id>", methods=["DELETE"])
 def delete_user(user_id):
     connection = None
@@ -277,14 +323,21 @@ def delete_user(user_id):
         }), 200
 
     except Error:
+        logger.exception("Database operation failed while deleting user")
         return jsonify({"error": "Database operation failed"}), 500
 
     finally:
         if cursor:
             cursor.close()
+
         if connection and connection.is_connected():
             connection.close()
 
 
+# Application entry point
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    logger.info("Flask application starting")
+
+    from waitress import serve
+
+    serve(app, host="0.0.0.0", port=5000)
